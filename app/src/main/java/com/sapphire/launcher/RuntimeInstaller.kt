@@ -280,7 +280,7 @@ object RuntimeInstaller {
 
                 when (typeFlag) {
                     '5' -> outFile.mkdirs()
-                    '0', ' ' -> {
+                    '0', '\u0000' -> {
                         outFile.parentFile?.mkdirs()
                         FileOutputStream(outFile).use { fos ->
                             var remaining = size

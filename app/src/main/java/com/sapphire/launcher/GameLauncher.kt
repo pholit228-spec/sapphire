@@ -54,7 +54,7 @@ object GameLauncher {
             args.add("-javaagent:${authlib.absolutePath}=ely.by")
             onLog("[Sapphire] Enabled Ely.by authlib-injector hook")
         }
-        if (flags.isNotBlank()) args.addAll(flags.split("\s+".toRegex()).filter { it.isNotBlank() })
+        if (flags.isNotBlank()) args.addAll(flags.split("\\s+".toRegex()).filter { it.isNotBlank() })
 
         val runtimeDir = RuntimeInstaller.getRuntimeDir(context)
         val javaBin = RuntimeInstaller.getJavaBinary(context)
