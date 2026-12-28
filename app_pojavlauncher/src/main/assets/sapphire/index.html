@@ -1308,7 +1308,7 @@ function renderHome() {
     $('#heroStatus').textContent = 'Empty';
     $('#heroDot').style.setProperty('--dc', 'var(--muted)');
     $('#tRam').textContent = `${alloc.toFixed(1)} GB`;
-    $('#tRen').textContent = REN_NAME[settings.renderer] || settings.renderer;
+    $('#tRen').textContent = (RENDERERS[settings.renderer] && RENDERERS[settings.renderer].short) || settings.renderer;
     $('#tMods').textContent = '0';
     $('#playSub').textContent = 'Tap to create instance';
     const pStrong = $('#playBtn strong');

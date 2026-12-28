@@ -23,7 +23,11 @@ import androidx.activity.result.contract.ActivityResultContracts;
 import androidx.appcompat.app.AppCompatActivity;
 import androidx.core.content.FileProvider;
 
+import net.kdt.pojavlaunch.extra.ExtraConstants;
+import net.kdt.pojavlaunch.extra.ExtraCore;
 import net.kdt.pojavlaunch.lifecycle.ContextAwareDoneListener;
+import net.kdt.pojavlaunch.lifecycle.ContextExecutor;
+import net.kdt.pojavlaunch.tasks.AsyncVersionList;
 import net.kdt.pojavlaunch.prefs.LauncherPreferences;
 import net.kdt.pojavlaunch.tasks.AsyncMinecraftDownloader;
 import net.kdt.pojavlaunch.tasks.MinecraftDownloader;
@@ -83,6 +87,14 @@ public class SapphireLauncherActivity extends AppCompatActivity {
         Tools.initStorageConstants(this);
         LauncherPreferences.loadPreferences(this);
         LauncherProfiles.load();
+        ContextExecutor.setActivity(this);
+        // Preload Mojang version_manifest_v2.json into ExtraCore
+        new AsyncVersionList().getVersionList(versionList -> {
+            if (versionList != null) {
+                ExtraCore.setValue(ExtraConstants.RELEASE_TABLE, versionList);
+                emitLog("[PojavEngine] Loaded Mojang version list (" + (versionList.versions != null ? versionList.versions.length : 0) + " versions)");
+            }
+        }, false);
 
         mWebView = new WebView(this);
         mWebView.setFocusable(true);
@@ -145,6 +157,18 @@ public class SapphireLauncherActivity extends AppCompatActivity {
     }
 
     @Override
+    protected void onResume() {
+        super.onResume();
+        ContextExecutor.setActivity(this);
+    }
+
+    @Override
+    protected void onDestroy() {
+        ContextExecutor.clearActivity();
+        super.onDestroy();
+    }
+
+    @Override
     public void onBackPressed() {
         if (mWebView != null && mWebView.canGoBack()) {
             mWebView.goBack();
@@ -181,6 +205,40 @@ public class SapphireLauncherActivity extends AppCompatActivity {
             if (mWebView != null) {
                 mWebView.evaluateJavascript("window.onSapphireLog && window.onSapphireLog(" + quoted + ")", null);
             }
+        });
+    }
+
+    private void startPojavDownloadAndLaunch(String normalized, JMinecraftVersionList.Version mcVersion) {
+        runOnUiThread(() -> {
+            toast("Downloading Minecraft " + normalized + "...");
+            emitLog("[PojavEngine] Downloading game files for " + normalized + "...");
+            new MinecraftDownloader().start(
+                    SapphireLauncherActivity.this,
+                    mcVersion,
+                    normalized,
+                    new AsyncMinecraftDownloader.DoneListener() {
+                        @Override
+                        public void onDownloadDone() {
+                            emitLog("[PojavEngine] Download complete! Starting MainActivity...");
+                            runOnUiThread(() -> {
+                                toast("Launching Minecraft " + normalized + "!");
+                                Intent mainIntent = new Intent(SapphireLauncherActivity.this, MainActivity.class);
+                                mainIntent.putExtra(MainActivity.INTENT_MINECRAFT_VERSION, normalized);
+                                mainIntent.addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP);
+                                startActivity(mainIntent);
+                            });
+                        }
+
+                        @Override
+                        public void onDownloadFailed(Throwable throwable) {
+                            String err = throwable != null ? throwable.getMessage() : "Unknown download error";
+                            emitLog("[ERROR] Minecraft download failed: " + err);
+                            runOnUiThread(() ->
+                                Toast.makeText(SapphireLauncherActivity.this, "Launch error: " + err, Toast.LENGTH_LONG).show()
+                            );
+                        }
+                    }
+            );
         });
     }
 
@@ -406,15 +464,19 @@ public class SapphireLauncherActivity extends AppCompatActivity {
                     JMinecraftVersionList.Version mcVersion = AsyncMinecraftDownloader.getListedVersion(normalized);
 
                     emitLog("[PojavEngine] Launching real Minecraft " + normalized + " | RAM: " + ramMb + "MB | Renderer: " + renderer);
-                    runOnUiThread(() -> {
-                        toast("Starting Minecraft " + normalized + " via Pojav engine...");
-                        new MinecraftDownloader().start(
-                                SapphireLauncherActivity.this,
-                                mcVersion,
-                                normalized,
-                                new ContextAwareDoneListener(SapphireLauncherActivity.this, normalized)
-                        );
-                    });
+                    if (mcVersion == null) {
+                        emitLog("[PojavEngine] Version list missing; refreshing Mojang manifest...");
+                        toast("Loading Mojang version list...");
+                        new AsyncVersionList().getVersionList(versionList -> {
+                            if (versionList != null) {
+                                ExtraCore.setValue(ExtraConstants.RELEASE_TABLE, versionList);
+                            }
+                            JMinecraftVersionList.Version resolved = AsyncMinecraftDownloader.getListedVersion(normalized);
+                            startPojavDownloadAndLaunch(normalized, resolved);
+                        }, false);
+                    } else {
+                        startPojavDownloadAndLaunch(normalized, mcVersion);
+                    }
                 } catch (Exception e) {
                     emitLog("[ERROR] Pojav launch failed: " + e.getMessage());
                     toast("Launch error: " + e.getMessage());
