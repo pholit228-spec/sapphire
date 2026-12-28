@@ -48,6 +48,7 @@ import java.io.InputStreamReader;
 import java.net.HttpURLConnection;
 import java.net.URL;
 import java.nio.charset.StandardCharsets;
+import java.util.ArrayList;
 import java.util.List;
 import java.util.Locale;
 import java.util.UUID;
@@ -233,8 +234,6 @@ public class SapphireLauncherActivity extends AppCompatActivity {
     }
 
     private int requiredJavaMajor(String mcVersion) {
-        if (mcVersion == null) return 21;
-        // 1.20.5+ and 1.21+ require Java 21; 1.17-1.20.4 require Java 17 (Java 21 works for modern MC too).
         return 21;
     }
 
@@ -261,6 +260,21 @@ public class SapphireLauncherActivity extends AppCompatActivity {
             emitLog("[JRE] Failed to scan installed runtimes: " + t.getMessage());
         }
         return null;
+    }
+
+    private void emitJreProgress(boolean active, String stage, int pct, String detail, boolean isError) {
+        try {
+            JSONObject payload = new JSONObject();
+            payload.put("active", active);
+            payload.put("stage", stage != null ? stage : "");
+            payload.put("pct", pct);
+            payload.put("detail", detail != null ? detail : "");
+            payload.put("error", isError);
+            String js = "window.onSapphireJreProgress && window.onSapphireJreProgress(" + payload.toString() + ")";
+            runOnUiThread(() -> {
+                if (mWebView != null) mWebView.evaluateJavascript(js, null);
+            });
+        } catch (Throwable ignored) {}
     }
 
     private HttpURLConnection openWithRedirects(String rawUrl) throws IOException {
@@ -306,12 +320,12 @@ public class SapphireLauncherActivity extends AppCompatActivity {
         }
     }
 
-    private void downloadFileWithProgress(String url, File dest, String label) throws IOException {
+    private void downloadFileWithProgress(String url, File dest, String stageLabel) throws IOException {
         HttpURLConnection conn = openWithRedirects(url);
         long total = conn.getContentLengthLong();
         long read = 0;
         int lastPct = -1;
-        long lastToastMs = 0;
+        long lastUiMs = 0;
         try (InputStream in = conn.getInputStream(); FileOutputStream fos = new FileOutputStream(dest)) {
             byte[] buf = new byte[32768];
             int n;
@@ -321,20 +335,19 @@ public class SapphireLauncherActivity extends AppCompatActivity {
                 long now = System.currentTimeMillis();
                 if (total > 0) {
                     int pct = (int) Math.min(100, (read * 100L) / total);
-                    if (pct >= lastPct + 5 || pct == 100) {
+                    if (pct != lastPct && (now - lastUiMs >= 80 || pct == 100)) {
                         lastPct = pct;
-                        String mb = String.format(Locale.US, "%.1f/%.1f MB", read / 1048576.0, total / 1048576.0);
-                        emitLog("[JRE] " + label + ": " + pct + "% (" + mb + ")");
-                        if (now - lastToastMs > 2200 || pct == 100) {
-                            lastToastMs = now;
-                            toast(label + ": " + pct + "%");
+                        lastUiMs = now;
+                        String mb = String.format(Locale.US, "%.1f / %.1f MB", read / 1048576.0, total / 1048576.0);
+                        emitJreProgress(true, stageLabel, pct, mb, false);
+                        if (pct % 10 == 0 || pct == 100) {
+                            emitLog("[JRE] " + stageLabel + ": " + pct + "% (" + mb + ")");
                         }
                     }
-                } else if (now - lastToastMs > 3000) {
-                    lastToastMs = now;
+                } else if (now - lastUiMs >= 200) {
+                    lastUiMs = now;
                     String mb = String.format(Locale.US, "%.1f MB", read / 1048576.0);
-                    emitLog("[JRE] " + label + ": " + mb);
-                    toast(label + ": " + mb);
+                    emitJreProgress(true, stageLabel, -1, mb, false);
                 }
             }
         } finally {
@@ -343,7 +356,6 @@ public class SapphireLauncherActivity extends AppCompatActivity {
     }
 
     private String[] resolveMojoJre21Urls(String archToken) {
-        // Returns [singleOrZipUrl, universalUrlOrNull, binArchUrlOrNull]
         try {
             String json = fetchText(MOJO_RELEASES_API);
             JSONObject release = new JSONObject(json);
@@ -361,8 +373,7 @@ public class SapphireLauncherActivity extends AppCompatActivity {
                 if (dl.isEmpty()) continue;
 
                 boolean is21 = name.contains("21") && (name.contains("jre") || name.contains("jdk"));
-                if (!is21) continue;
-                if (name.contains("ios")) continue;
+                if (!is21 || name.contains("ios")) continue;
 
                 boolean archMatch = name.contains(archToken)
                         || ("arm64".equals(archToken) && name.contains("aarch64"));
@@ -392,58 +403,154 @@ public class SapphireLauncherActivity extends AppCompatActivity {
         return null;
     }
 
+    private File findReleaseDir(File dir, int maxDepth) {
+        if (dir == null || !dir.isDirectory() || maxDepth < 0) return null;
+        if (new File(dir, "release").isFile()) return dir;
+        File[] children = dir.listFiles();
+        if (children == null) return null;
+        for (File c : children) {
+            if (c.isDirectory()) {
+                File found = findReleaseDir(c, maxDepth - 1);
+                if (found != null) return found;
+            }
+        }
+        return null;
+    }
+
+    private void copyDirectory(File src, File dst) throws IOException {
+        if (!dst.exists() && !dst.mkdirs()) {
+            throw new IOException("Cannot create dir: " + dst.getAbsolutePath());
+        }
+        File[] children = src.listFiles();
+        if (children == null) return;
+        byte[] buf = new byte[32768];
+        for (File c : children) {
+            File target = new File(dst, c.getName());
+            if (c.isDirectory()) {
+                copyDirectory(c, target);
+            } else {
+                try (InputStream in = new FileInputStream(c); FileOutputStream out = new FileOutputStream(target)) {
+                    int n;
+                    while ((n = in.read(buf)) != -1) out.write(buf, 0, n);
+                }
+                String name = target.getName();
+                if (name.endsWith(".so") || name.equals("jspawnhelper") || (target.getParentFile() != null && target.getParentFile().getName().equals("bin"))) {
+                    //noinspection ResultOfMethodCallIgnored
+                    target.setExecutable(true, false);
+                }
+            }
+        }
+    }
+
+    private void collectTarXzFiles(File dir, List<File> out) {
+        if (dir == null || !dir.isDirectory()) return;
+        File[] children = dir.listFiles();
+        if (children == null) return;
+        for (File c : children) {
+            if (c.isDirectory()) {
+                collectTarXzFiles(c, out);
+            } else if (c.getName().toLowerCase(Locale.ROOT).endsWith(".tar.xz")) {
+                out.add(c);
+            }
+        }
+    }
+
     private void installFromZipFile(File zipFile, String archToken, String runtimeName) throws IOException {
         File extractDir = new File(getCacheDir(), "sapphire_jre_extract");
         if (extractDir.exists()) deleteRecursive(extractDir);
-        extractDir.mkdirs();
+        if (!extractDir.mkdirs()) throw new IOException("Failed to create temp extract dir");
+        String canonicalExtract = extractDir.getCanonicalPath() + File.separator;
 
-        File singleTarXz = null;
-        File universalTarXz = null;
-        File binTarXz = null;
+        emitJreProgress(true, "Распаковка OpenJDK 21...", -1, "Подготовка архива", false);
 
+        int entryCount = 0;
+        long lastUiMs = 0;
         try (ZipInputStream zis = new ZipInputStream(new FileInputStream(zipFile))) {
             ZipEntry entry;
             byte[] buf = new byte[32768];
             while ((entry = zis.getNextEntry()) != null) {
-                if (entry.isDirectory()) {
+                File out = new File(extractDir, entry.getName());
+                String canonicalOut = out.getCanonicalPath();
+                if (!canonicalOut.startsWith(canonicalExtract) && !canonicalOut.equals(extractDir.getCanonicalPath())) {
                     zis.closeEntry();
                     continue;
                 }
-                String rawName = entry.getName();
-                String base = new File(rawName).getName().toLowerCase(Locale.ROOT);
-                File out = new File(extractDir, base);
-                try (FileOutputStream fos = new FileOutputStream(out)) {
-                    int n;
-                    while ((n = zis.read(buf)) != -1) fos.write(buf, 0, n);
-                }
-                if (base.endsWith(".tar.xz")) {
-                    if (base.contains("universal")) {
-                        universalTarXz = out;
-                    } else if (base.contains("bin-") && (base.contains(archToken) || ("arm64".equals(archToken) && base.contains("aarch64")))) {
-                        binTarXz = out;
-                    } else if (singleTarXz == null) {
-                        singleTarXz = out;
+                if (entry.isDirectory()) {
+                    //noinspection ResultOfMethodCallIgnored
+                    out.mkdirs();
+                } else {
+                    File parent = out.getParentFile();
+                    if (parent != null && !parent.exists()) {
+                        //noinspection ResultOfMethodCallIgnored
+                        parent.mkdirs();
                     }
+                    try (FileOutputStream fos = new FileOutputStream(out)) {
+                        int n;
+                        while ((n = zis.read(buf)) != -1) fos.write(buf, 0, n);
+                    }
+                }
+                entryCount++;
+                long now = System.currentTimeMillis();
+                if (now - lastUiMs >= 250) {
+                    lastUiMs = now;
+                    emitJreProgress(true, "Распаковка OpenJDK 21...", -1, "Файлов: " + entryCount, false);
                 }
                 zis.closeEntry();
             }
         }
 
         try {
-            if (universalTarXz != null && binTarXz != null) {
-                emitLog("[JRE] Unpacking universal + bin-" + archToken + "...");
-                try (InputStream uIn = new FileInputStream(universalTarXz);
-                     InputStream bIn = new FileInputStream(binTarXz)) {
-                    MultiRTUtils.installRuntimeNamedBinpack(uIn, bIn, runtimeName, "sapphire-auto-21");
+            // Case A: ZIP contains .tar.xz archives (Pojav / MojoLauncher CI artifacts)
+            List<File> tarXzFiles = new ArrayList<>();
+            collectTarXzFiles(extractDir, tarXzFiles);
+
+            if (!tarXzFiles.isEmpty()) {
+                File singleTarXz = null;
+                File universalTarXz = null;
+                File binTarXz = null;
+                for (File f : tarXzFiles) {
+                    String base = f.getName().toLowerCase(Locale.ROOT);
+                    if (base.contains("universal")) {
+                        universalTarXz = f;
+                    } else if (base.contains("bin-") && (base.contains(archToken) || ("arm64".equals(archToken) && base.contains("aarch64")))) {
+                        binTarXz = f;
+                    } else if (singleTarXz == null) {
+                        singleTarXz = f;
+                    }
                 }
-            } else if (singleTarXz != null) {
-                emitLog("[JRE] Unpacking " + singleTarXz.getName() + "...");
-                try (InputStream tIn = new FileInputStream(singleTarXz)) {
-                    MultiRTUtils.installRuntimeNamed(Tools.NATIVE_LIB_DIR, tIn, runtimeName);
+                if (universalTarXz != null && binTarXz != null) {
+                    emitLog("[JRE] Unpacking universal + bin-" + archToken + "...");
+                    emitJreProgress(true, "Установка OpenJDK 21...", -1, "Распаковка компонентов", false);
+                    try (InputStream uIn = new FileInputStream(universalTarXz);
+                         InputStream bIn = new FileInputStream(binTarXz)) {
+                        MultiRTUtils.installRuntimeNamedBinpack(uIn, bIn, runtimeName, "sapphire-auto-21");
+                    }
+                    return;
                 }
-            } else {
-                throw new IOException("No .tar.xz runtime archive found inside downloaded ZIP");
+                if (singleTarXz != null) {
+                    emitLog("[JRE] Unpacking " + singleTarXz.getName() + "...");
+                    emitJreProgress(true, "Установка OpenJDK 21...", -1, singleTarXz.getName(), false);
+                    try (InputStream tIn = new FileInputStream(singleTarXz)) {
+                        MultiRTUtils.installRuntimeNamed(Tools.NATIVE_LIB_DIR, tIn, runtimeName);
+                    }
+                    return;
+                }
             }
+
+            // Case B: ZIP directly contains extracted JRE tree (e.g. QuestCraftPlusPlus JRE-21.zip)
+            File releaseDir = findReleaseDir(extractDir, 3);
+            if (releaseDir == null) {
+                throw new IOException("Архив JRE не содержит release или .tar.xz");
+            }
+            emitLog("[JRE] Installing extracted runtime tree from " + releaseDir.getName() + "...");
+            emitJreProgress(true, "Установка OpenJDK 21...", -1, "Копирование рантайма", false);
+            File runtimeDest = new File(Tools.MULTIRT_HOME, runtimeName);
+            if (runtimeDest.exists()) deleteRecursive(runtimeDest);
+            if (!runtimeDest.getParentFile().exists()) {
+                //noinspection ResultOfMethodCallIgnored
+                runtimeDest.getParentFile().mkdirs();
+            }
+            copyDirectory(releaseDir, runtimeDest);
         } finally {
             deleteRecursive(extractDir);
         }
@@ -466,22 +573,21 @@ public class SapphireLauncherActivity extends AppCompatActivity {
         String runtimeName = SAPPHIRE_JRE21_NAME;
         File tempDir = new File(getCacheDir(), "sapphire_jre_dl");
         if (tempDir.exists()) deleteRecursive(tempDir);
-        tempDir.mkdirs();
+        if (!tempDir.mkdirs()) throw new IOException("Cannot create download cache dir");
 
         try {
+            emitJreProgress(true, "Поиск OpenJDK 21...", 0, "Подключение к GitHub", false);
             boolean installed = false;
             String[] mojo = resolveMojoJre21Urls(archToken);
             if (mojo != null) {
                 try {
                     if (mojo[1] != null && mojo[2] != null) {
                         emitLog("[JRE] Downloading OpenJDK 21 binpack (MojoLauncher)...");
-                        toastLong("Авто-установка OpenJDK 21...");
                         File uFile = new File(tempDir, "universal.tar.xz");
                         File bFile = new File(tempDir, "bin-" + archToken + ".tar.xz");
-                        downloadFileWithProgress(mojo[1], uFile, "OpenJDK 21 (core)");
-                        downloadFileWithProgress(mojo[2], bFile, "OpenJDK 21 (" + archToken + ")");
-                        emitLog("[JRE] Unpacking OpenJDK 21...");
-                        toast("Распаковка OpenJDK 21...");
+                        downloadFileWithProgress(mojo[1], uFile, "Скачивание OpenJDK 21 (ядро)");
+                        downloadFileWithProgress(mojo[2], bFile, "Скачивание OpenJDK 21 (" + archToken + ")");
+                        emitJreProgress(true, "Установка OpenJDK 21...", -1, "Распаковка компонентов", false);
                         try (InputStream uIn = new FileInputStream(uFile);
                              InputStream bIn = new FileInputStream(bFile)) {
                             MultiRTUtils.installRuntimeNamedBinpack(uIn, bIn, runtimeName, "sapphire-auto-21");
@@ -489,15 +595,13 @@ public class SapphireLauncherActivity extends AppCompatActivity {
                         installed = true;
                     } else if (mojo[0] != null) {
                         emitLog("[JRE] Downloading OpenJDK 21 (MojoLauncher): " + mojo[0]);
-                        toastLong("Авто-установка OpenJDK 21...");
                         boolean isZip = mojo[0].toLowerCase(Locale.ROOT).endsWith(".zip");
                         File dlFile = new File(tempDir, isZip ? "jre21.zip" : "jre21.tar.xz");
-                        downloadFileWithProgress(mojo[0], dlFile, "OpenJDK 21");
-                        emitLog("[JRE] Unpacking OpenJDK 21...");
-                        toast("Распаковка OpenJDK 21...");
+                        downloadFileWithProgress(mojo[0], dlFile, "Скачивание OpenJDK 21");
                         if (isZip) {
                             installFromZipFile(dlFile, archToken, runtimeName);
                         } else {
+                            emitJreProgress(true, "Установка OpenJDK 21...", -1, "Распаковка tar.xz", false);
                             try (InputStream in = new FileInputStream(dlFile)) {
                                 MultiRTUtils.installRuntimeNamed(Tools.NATIVE_LIB_DIR, in, runtimeName);
                             }
@@ -511,21 +615,19 @@ public class SapphireLauncherActivity extends AppCompatActivity {
 
             if (!installed) {
                 emitLog("[JRE] Downloading OpenJDK 21 from fallback mirror...");
-                toastLong("Авто-установка OpenJDK 21 (резерв)...");
                 File zipFile = new File(tempDir, "JRE-21.zip");
-                downloadFileWithProgress(FALLBACK_JRE21_ZIP_URL, zipFile, "OpenJDK 21");
-                emitLog("[JRE] Unpacking OpenJDK 21...");
-                toast("Распаковка OpenJDK 21...");
+                downloadFileWithProgress(FALLBACK_JRE21_ZIP_URL, zipFile, "Скачивание OpenJDK 21");
                 installFromZipFile(zipFile, archToken, runtimeName);
             }
 
+            emitJreProgress(true, "Проверка OpenJDK 21...", 100, "Настройка библиотек", false);
             MultiRTUtils.postPrepare(runtimeName);
             net.kdt.pojavlaunch.multirt.Runtime rt = MultiRTUtils.forceReread(runtimeName);
             if (rt == null || rt.versionString == null || rt.javaVersion < 17) {
                 throw new IOException("Installed runtime verification failed");
             }
             emitLog("[JRE] Installed " + runtimeName + " (Java " + rt.versionString + ", " + rt.arch + ")");
-            toast("OpenJDK 21 установлен!");
+            emitJreProgress(true, "OpenJDK 21 готов", 100, "Java " + rt.versionString + " (" + rt.arch + ")", false);
             return runtimeName;
         } finally {
             deleteRecursive(tempDir);
@@ -543,7 +645,7 @@ public class SapphireLauncherActivity extends AppCompatActivity {
 
     private void startPojavDownloadAndLaunch(String normalized, JMinecraftVersionList.Version mcVersion) {
         runOnUiThread(() -> {
-            toast("Downloading Minecraft " + normalized + "...");
+            emitJreProgress(true, "Загрузка Minecraft " + normalized, -1, "Проверка файлов игры...", false);
             emitLog("[PojavEngine] Downloading game files for " + normalized + "...");
             new MinecraftDownloader().start(
                     SapphireLauncherActivity.this,
@@ -553,8 +655,8 @@ public class SapphireLauncherActivity extends AppCompatActivity {
                         @Override
                         public void onDownloadDone() {
                             emitLog("[PojavEngine] Download complete! Starting MainActivity...");
+                            emitJreProgress(false, "", 100, "", false);
                             runOnUiThread(() -> {
-                                toast("Launching Minecraft " + normalized + "!");
                                 Intent mainIntent = new Intent(SapphireLauncherActivity.this, MainActivity.class);
                                 mainIntent.putExtra(MainActivity.INTENT_MINECRAFT_VERSION, normalized);
                                 mainIntent.addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP);
@@ -566,9 +668,7 @@ public class SapphireLauncherActivity extends AppCompatActivity {
                         public void onDownloadFailed(Throwable throwable) {
                             String err = throwable != null ? throwable.getMessage() : "Unknown download error";
                             emitLog("[ERROR] Minecraft download failed: " + err);
-                            runOnUiThread(() ->
-                                    Toast.makeText(SapphireLauncherActivity.this, "Launch error: " + err, Toast.LENGTH_LONG).show()
-                            );
+                            emitJreProgress(true, "Ошибка запуска", 0, err, true);
                         }
                     }
             );
@@ -577,10 +677,6 @@ public class SapphireLauncherActivity extends AppCompatActivity {
 
     private void toast(String msg) {
         runOnUiThread(() -> Toast.makeText(this, msg, Toast.LENGTH_SHORT).show());
-    }
-
-    private void toastLong(String msg) {
-        runOnUiThread(() -> Toast.makeText(this, msg, Toast.LENGTH_LONG).show());
     }
 
     public class SapphireBridge {
@@ -616,16 +712,15 @@ public class SapphireLauncherActivity extends AppCompatActivity {
 
         @JavascriptInterface
         public void installJre21() {
-            if (!mInstallingJre.compareAndSet(false, true)) {
-                toast("OpenJDK 21 уже скачивается...");
-                return;
-            }
+            if (!mInstallingJre.compareAndSet(false, true)) return;
             mIo.execute(() -> {
                 try {
                     installOpenJdk21Sync();
+                    try { Thread.sleep(700); } catch (InterruptedException ignored) {}
+                    emitJreProgress(false, "", 100, "", false);
                 } catch (Exception e) {
                     emitLog("[ERROR] Auto-install OpenJDK 21 failed: " + e.getMessage());
-                    toastLong("Ошибка установки OpenJDK 21: " + e.getMessage());
+                    emitJreProgress(true, "Ошибка установки OpenJDK 21", 0, e.getMessage(), true);
                 } finally {
                     mInstallingJre.set(false);
                 }
@@ -821,10 +916,7 @@ public class SapphireLauncherActivity extends AppCompatActivity {
                     int reqJava = requiredJavaMajor(mcVer);
                     String rtName = findCompatibleRuntime(reqJava);
                     if (rtName == null) {
-                        if (!mInstallingJre.compareAndSet(false, true)) {
-                            toast("Дождитесь завершения установки OpenJDK 21...");
-                            return;
-                        }
+                        if (!mInstallingJre.compareAndSet(false, true)) return;
                         try {
                             emitLog("[JRE] No compatible Java " + reqJava + "+ found. Starting automatic OpenJDK 21 install...");
                             rtName = installOpenJdk21Sync();
@@ -858,7 +950,7 @@ public class SapphireLauncherActivity extends AppCompatActivity {
                     emitLog("[PojavEngine] Launching real Minecraft " + normalized + " | Java: " + rtName + " | RAM: " + ramMb + "MB | Renderer: " + renderer);
                     if (mcVersion == null) {
                         emitLog("[PojavEngine] Version list missing; refreshing Mojang manifest...");
-                        toast("Loading Mojang version list...");
+                        emitJreProgress(true, "Загрузка списка версий...", -1, "Mojang manifest", false);
                         new AsyncVersionList().getVersionList(versionList -> {
                             if (versionList != null) {
                                 ExtraCore.setValue(ExtraConstants.RELEASE_TABLE, versionList);
@@ -871,7 +963,7 @@ public class SapphireLauncherActivity extends AppCompatActivity {
                     }
                 } catch (Exception e) {
                     emitLog("[ERROR] Pojav launch failed: " + e.getMessage());
-                    toastLong("Launch error: " + e.getMessage());
+                    emitJreProgress(true, "Ошибка запуска", 0, e.getMessage(), true);
                 }
             });
         }

@@ -610,6 +610,27 @@ input[type=color]::-moz-color-swatch{border:1px solid var(--border-strong);borde
 @media (prefers-reduced-motion:reduce){
   *,*::before,*::after{animation:none!important;transition-duration:.01ms!important;transition-delay:0s!important}
 }
+
+/* Sapphire OpenJDK / Launch Progress Bar Overlay */
+.sap-prog-ov{position:fixed;inset:0;z-index:9999;display:none;align-items:center;justify-content:center;padding:24px;background:rgba(15,23,42,.42);backdrop-filter:blur(10px);-webkit-backdrop-filter:blur(10px)}
+.sap-prog-ov.show{display:flex;animation:sapFade .18s ease-out}
+@keyframes sapFade{from{opacity:0}to{opacity:1}}
+.sap-prog-card{width:100%;max-width:340px;border-radius:22px;padding:18px 18px 16px;background:var(--card,#fff);color:var(--ink,#0f172a);border:1px solid var(--line,rgba(15,23,42,.1));box-shadow:0 24px 60px rgba(15,23,42,.28)}
+.sap-prog-top{display:flex;align-items:center;gap:12px;margin-bottom:14px}
+.sap-prog-ico{width:38px;height:38px;border-radius:12px;display:grid;place-items:center;background:rgba(37,99,235,.12);color:#2563eb;flex:0 0 auto}
+.sap-prog-ico.err{background:rgba(220,38,38,.12);color:#dc2626}
+.sap-prog-meta{min-width:0;flex:1}
+.sap-prog-stage{font-size:14.5px;font-weight:700;letter-spacing:-.01em;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.sap-prog-detail{font-size:12px;opacity:.68;margin-top:2px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.sap-prog-pct{font-size:13px;font-weight:700;font-variant-numeric:tabular-nums;opacity:.9;flex:0 0 auto}
+.sap-prog-track{position:relative;height:8px;border-radius:999px;background:rgba(148,163,184,.24);overflow:hidden}
+.sap-prog-fill{height:100%;width:0%;border-radius:999px;background:linear-gradient(90deg,#1d4ed8,#3b82f6,#60a5fa);transition:width .18s ease-out}
+.sap-prog-fill.err{background:#dc2626}
+.sap-prog-fill.indet{width:42%;position:absolute;top:0;left:0;animation:sapIndet 1.15s ease-in-out infinite}
+@keyframes sapIndet{0%{left:-42%}100%{left:100%}}
+.sap-prog-actions{display:none;justify-content:flex-end;margin-top:12px}
+.sap-prog-actions.show{display:flex}
+.sap-prog-close{appearance:none;border:0;border-radius:10px;padding:7px 14px;font-size:12.5px;font-weight:600;background:rgba(148,163,184,.18);color:inherit;cursor:pointer}
 </style>
 </head><body>
 <div class="stage">
@@ -1278,6 +1299,43 @@ window.onSapphireElyAuth = function(jsonStr) {
     }
   } catch (e) { toast('Ely.by auth error'); }
 };
+window.onSapphireJreProgress = function(p) {
+  const ov = document.getElementById('sapphireJreBar');
+  if (!ov) return;
+  if (!p || !p.active) { ov.classList.remove('show'); return; }
+  ov.classList.add('show');
+  const stage = document.getElementById('sapProgStage');
+  const detail = document.getElementById('sapProgDetail');
+  const pct = document.getElementById('sapProgPct');
+  const fill = document.getElementById('sapProgFill');
+  const ico = document.getElementById('sapProgIco');
+  const actions = document.getElementById('sapProgActions');
+  if (stage) stage.textContent = p.stage || 'OpenJDK 21';
+  if (detail) detail.textContent = p.detail || '';
+  if (ico) ico.classList.toggle('err', !!p.error);
+  if (fill) {
+    fill.classList.toggle('err', !!p.error);
+    if (p.error) {
+      fill.classList.remove('indet');
+      fill.style.width = '100%';
+    } else if (typeof p.pct === 'number' && p.pct >= 0) {
+      fill.classList.remove('indet');
+      fill.style.width = Math.max(2, Math.min(100, p.pct)) + '%';
+    } else {
+      fill.classList.add('indet');
+    }
+  }
+  if (pct) {
+    pct.textContent = p.error ? '!' : (typeof p.pct === 'number' && p.pct >= 0 ? Math.round(p.pct) + '%' : '');
+  }
+  if (actions) actions.classList.toggle('show', !!p.error);
+};
+document.addEventListener('click', (e) => {
+  if (e.target && e.target.id === 'sapProgCloseBtn') {
+    const ov = document.getElementById('sapphireJreBar');
+    if (ov) ov.classList.remove('show');
+  }
+});
 window.onSapphireLog = function(line) {
   const c = $('#logBody');
   if (!c) return;
@@ -2307,4 +2365,22 @@ applyTheme(); applyWall(); renderThemeUI(); renderPerf(); renderAccount(); rende
 setTab('perf'); setPreset(hudCfg.preset); setHudMode('test'); moveBlob(0); fit();
 })();
 </script>
+<div id="sapphireJreBar" class="sap-prog-ov" role="dialog" aria-live="polite">
+  <div class="sap-prog-card">
+    <div class="sap-prog-top">
+      <div id="sapProgIco" class="sap-prog-ico">
+        <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3v12"/><path d="m7 10 5 5 5-5"/><path d="M5 20h14"/></svg>
+      </div>
+      <div class="sap-prog-meta">
+        <div id="sapProgStage" class="sap-prog-stage">OpenJDK 21</div>
+        <div id="sapProgDetail" class="sap-prog-detail">Подготовка...</div>
+      </div>
+      <div id="sapProgPct" class="sap-prog-pct">0%</div>
+    </div>
+    <div class="sap-prog-track"><div id="sapProgFill" class="sap-prog-fill"></div></div>
+    <div id="sapProgActions" class="sap-prog-actions">
+      <button type="button" class="sap-prog-close" id="sapProgCloseBtn">Закрыть</button>
+    </div>
+  </div>
+</div>
 </body></html>
