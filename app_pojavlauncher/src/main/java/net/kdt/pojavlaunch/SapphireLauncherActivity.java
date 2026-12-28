@@ -447,7 +447,9 @@ public class SapphireLauncherActivity extends AppCompatActivity {
 
                     // 3. Create/update real MinecraftProfile in Pojav LauncherProfiles
                     LauncherProfiles.load();
-                    String profileId = cfg.optString("instanceId", UUID.randomUUID().toString());
+                    // Pojav's LauncherProfiles.normalizeProfileIds() requires EVERY profile key to be a valid UUID!
+                    String rawId = cfg.optString("instanceId", profileName);
+                    String profileId = UUID.nameUUIDFromBytes(("sapphire:" + rawId).getBytes(java.nio.charset.StandardCharsets.UTF_8)).toString();
                     MinecraftProfile prof = new MinecraftProfile();
                     prof.name = profileName;
                     prof.lastVersionId = mcVer;
@@ -457,7 +459,7 @@ public class SapphireLauncherActivity extends AppCompatActivity {
                     LauncherProfiles.write();
                     LauncherPreferences.DEFAULT_PREF.edit()
                             .putString(LauncherPreferences.PREF_KEY_CURRENT_PROFILE, profileId)
-                            .apply();
+                            .commit();
 
                     // 4. Launch REAL PojavLauncher MinecraftDownloader -> MainActivity (libpojavexec.so + OpenJDK!)
                     String normalized = AsyncMinecraftDownloader.normalizeVersionId(mcVer);
